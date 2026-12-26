@@ -234,12 +234,12 @@ QR PLATBY ForVision OPTIKA
 
 
 <div style="display:grid;grid-template-columns:1fr auto auto;gap:10px;margin-bottom:10px">
-  <input id="vs" placeholder="VS">
+  <input id="vs" placeholder="VS" inputmode="numeric">
   <button type="button" onclick="newVS()">Nová</button>
   <button type="button" class="gray" onclick="reuseVS()">Znovu</button>
 </div>
 
-<input id="amount" placeholder="Částka">
+<input id="amount" placeholder="Částka" inputmode="decimal">
 <input id="note" placeholder="Poznámka">
 
 <div class="type-grid">
@@ -281,7 +281,7 @@ QR PLATBY ForVision OPTIKA
   <div id="qr"></div>
   <div id="info"></div>
   <div class="action-row" style="display:flex;gap:10px;margin-top:20px">
-    <button type="button" class="green" onclick="confirmQR()">ZAPLACENO</button>
+    <button type="button" id="confirmPayment" class="green" onclick="confirmQR()">ZAPLACENO</button>
     <button type="button" class="red" onclick="closeQR()">ZRUŠIT</button>
   </div>
 </div>
@@ -435,22 +435,16 @@ async function ensureQrTable(){
   )`);
 }
 const DEFAULT_IBAN = "CZ5620100000002903487859";
-let iban = localStorage.getItem("iban") || DEFAULT_IBAN;
+let iban = (localStorage.getItem("iban") || DEFAULT_IBAN).replace(/\s/g,"").toUpperCase();
 let records = [];
-let lastVS = parseInt(localStorage.getItem("lastVS") || "0", 10);
+let lastVS = localStorage.getItem("lastVSYear") === String(year) ? Number(localStorage.getItem("lastVS")) || 0 : 0;
 
-if(lastVS < 1){
-  const max = records.reduce((m, r) => {
-    const n = parseInt((r.vs || "").slice(-3), 10);
-    return (!isNaN(n) && n > m) ? n : m;
-  }, 0);
-  lastVS = max;
-  localStorage.setItem("lastVS", String(lastVS));
-}
+
 
 let currentRecord = null;
 let currentType = "ZÁLOHA";
 let pendingQr = null;
+let confirmingPayment = false;
 
 let panelOpen = false;
 let serverCount = null;
@@ -467,7 +461,7 @@ function updateAccountBanner(){
    el.innerHTML='✅ Účet OFTABAL s.r.o. (ForVision OPTIKA): 2903487859 / 2010';
  }else{
    el.style.background='#fee2e2';
-   el.innerHTML='⚠️ JINÝ ÚČET!<br>'+iban+'<br>Výchozí účet ForVision OPTIKA (OFTABAL s.r.o.): 2903487859 / 2010';
+   el.innerHTML='⚠️ JINÝ ÚČET!<br>'+escHtml(iban)+'<br>Výchozí účet ForVision OPTIKA (OFTABAL s.r.o.): 2903487859 / 2010';
  }
 }
 
@@ -533,6 +527,7 @@ const completeBtnEl = document.getElementById("completeBtn");
 
 function save(){
   localStorage.setItem("lastVS", String(lastVS));
+  localStorage.setItem("lastVSYear", String(year));
 }
 
 async function saveRecord(record){
@@ -564,22 +559,36 @@ function formatDateLong(dateValue){
 }
 
 function parseAmount(value){
-  const n = parseFloat(String(value || "").replace(",", ".").replace(/\s/g, ""));
-  return Number.isFinite(n) ? Math.round(n) : NaN;
+  const raw = String(value || "").replace(/\s/g, "").replace(",", ".");
+  if(!/^\d+(?:\.\d{1,2})?$/.test(raw)) return NaN;
+  const n = Number(raw);
+  return Number.isSafeInteger(Math.round(n)) ? Math.round(n) : NaN;
 }
 
 function normalizeVsInput(raw){
-  let v = String(raw || "").trim().replace(/\s/g, "");
-  if(!v) return "";
+  const v = String(raw || "").trim().replace(/\s/g, "");
   if(/^\d{3}$/.test(v)) return String(year) + "0" + v;
-  if(/^\d{8}$/.test(v)) return v;
-  return v;
+  return /^\d{1,10}$/.test(v) ? v : "";
 }
 
 function displayVs(vs){
-  const s = String(vs || "");
-  if(/^\d{8}$/.test(s) && s.startsWith(String(year))) return s.slice(-3);
-  return s;
+  const v = String(vs || "");
+  return /^\d{8}$/.test(v) && v.startsWith(String(year)+"0") ? v.slice(-3) : v;
+}
+
+function annualSequence(vs){
+  const v = String(vs || "");
+  return /^\d{8}$/.test(v) && v.startsWith(String(year)) ? Number(v.slice(4)) : 0;
+}
+
+function activeRecords(){
+  return records.filter(r => !r.deletedPendingSync);
+}
+
+function nextOrderVS(){
+  const max = records.reduce((m,r) => Math.max(m,annualSequence(r.vs)), lastVS);
+  if(max >= 9999) return "";
+  return displayVs(String(year) + String(max+1).padStart(4,"0"));
 }
 
 function setType(type, button){
@@ -598,15 +607,9 @@ function quickDoplatek(){
 }
 
 function newVS(){
-  let max = 0;
-  records.forEach(r => {
-    const n = parseInt((r.vs || "0").slice(-3), 10);
-    if(!isNaN(n) && n > max) max = n;
-  });
-  const next = max + 1;
-  lastVS = next;
-  save();
-  vsEl.value = String(next).padStart(3, "0");
+  const next = nextOrderVS();
+  if(!next){ alert("Roční řada VS je vyčerpána; zadej nové číslo ručně."); return; }
+  vsEl.value = next;
   amountEl.value = "";
   noteEl.value = "";
   amountEl.focus();
@@ -621,15 +624,19 @@ function reuseVS(){
   updateSummary();
 }
 
+function validIban(value){
+  const v = String(value || "").replace(/\s/g,"").toUpperCase();
+  if(!/^CZ\d{22}$/.test(v)) return false;
+  const rearranged = (v.slice(4)+v.slice(0,4)).replace(/[A-Z]/g,c=>String(c.charCodeAt(0)-55));
+  let remainder = 0;
+  for(const digit of rearranged) remainder = (remainder*10+Number(digit))%97;
+  return remainder===1;
+}
+
 function buildSPD(vs, amount){
-
-  if((iban||'').replace(/\s/g,'')!==OFTABAL_IBAN){
-    if(!confirm('POZOR! QR bude vytvořen na jiný účet než OFTABAL. Pokračovat?')){
-      return '';
-    }
-  }
-
-  return "SPD*1.0*ACC:" + iban + "*AM:" + amount + "*CC:CZK*X-VS:" + vs;
+  if(!validIban(iban)){ alert("Neplatný IBAN. Oprav jej v Setup."); return ""; }
+  if(iban!==OFTABAL_IBAN && !confirm("POZOR! QR bude vytvořen na jiný účet než ForVision. Pokračovat?")) return "";
+  return "SPD*1.0*ACC:" + iban + "*AM:" + amount.toFixed(2) + "*CC:CZK*X-VS:" + vs;
 }
 
 function badgeHTML(type){
@@ -640,13 +647,13 @@ function badgeHTML(type){
 }
 
 function getPaid(vs){
-  return records
+  return activeRecords()
     .filter(r => String(r.vs) === String(vs))
     .reduce((s, r) => s + Number(r.amount || 0), 0);
 }
 
 function getCountForVs(vs){
-  return records.filter(r => String(r.vs) === String(vs)).length;
+  return activeRecords().filter(r => String(r.vs) === String(vs)).length;
 }
 
 function updateSummary(){
@@ -680,12 +687,12 @@ function receiptHTML(r){
 Praha 10, Plaňanská 1<br>
 IČO: 29415209<br>
 <br>
-<b>DOKLAD:</b> ${r.vs ? "FV-" + r.vs + "-" + String(r.id || "").slice(-4) : ""}<br>
-<b>VS:</b> ${r.vs}<br>
+<b>DOKLAD:</b> ${escHtml(r.vs ? "FV-" + r.vs + "-" + String(r.id || "").slice(-4) : "")}<br>
+<b>VS:</b> ${escHtml(r.vs)}<br>
 <b>Datum:</b> ${formatDateLong(r.date)}<br><br>
 <hr>
-<b>Částka:</b> ${r.amount} Kč<br>
-<b>Typ:</b> ${r.type}<br>
+<b>Částka:</b> ${escHtml(r.amount)} Kč<br>
+<b>Typ:</b> ${escHtml(r.type)}<br>
 <b>Forma úhrady:</b> QR platba<br><br>
 <hr>
 <b>Celkem uhrazeno (VS):</b> ${totalPaid} Kč<br>
@@ -695,14 +702,11 @@ ${escHtml(r.note || "")}
 </div>`;
 }
 
-function showRecord(r){
+function showRecord(r, spd = ""){
   currentRecord = r;
   qrEl.innerHTML = "";
-  new QRCode(qrEl, {
-    text: buildSPD(r.vs, r.amount),
-    width: 180,
-    height: 180
-  });
+  if(spd) new QRCode(qrEl, {text:spd,width:180,height:180});
+  document.getElementById("confirmPayment").style.display = spd ? "" : "none";
   infoEl.innerHTML = receiptHTML(r);
   overlayEl.style.display = "flex";
 }
@@ -726,16 +730,13 @@ function generateQR(){
     return;
   }
 
-  const exists = records.some(r => String(r.vs) === String(vs));
-  if(currentType === "CELÁ ČÁSTKA" && exists){
+  const exists = activeRecords().some(r => String(r.vs) === String(vs));
+  if((currentType === "CELÁ ČÁSTKA" || currentType === "ZÁLOHA") && exists){
     if(!confirm("VS už existuje. Opravdu uložit další platbu pod stejným VS?")) return;
   }
 
-  const suffix = parseInt(String(vs).slice(-3), 10);
-  if(!isNaN(suffix) && suffix > lastVS){
-    lastVS = suffix;
-    save();
-  }
+  const spd = buildSPD(vs,amount);
+  if(!spd) return;
 
   pendingQr = {
     id: Date.now().toString(36) + Math.random().toString(36).slice(2,8),
@@ -746,30 +747,28 @@ function generateQR(){
     note: noteEl.value || ""
   };
 
-  showRecord(pendingQr);
+  showRecord(pendingQr,spd);
 }
 
-function getLatestRecordByVs(vs){
-  const items = records.filter(x => String(x.vs) === String(vs));
-  if(!items.length) return null;
-  return items.slice().sort((a,b) => new Date(b.date) - new Date(a.date))[0];
-}
-
-function openRecord(vs){
-  const r = getLatestRecordByVs(vs);
+function openRecord(id){
+  if(confirmingPayment) return;
+  const r = activeRecords().find(x=>String(x.id)===String(id));
   if(!r) return;
+  pendingQr = null;
   showRecord(r);
 }
 
 function closeQR(){
+  if(confirmingPayment) return;
   overlayEl.style.display = "none";
   currentRecord = null;
+  pendingQr = null;
 }
 
 function render(){
   const q = (searchEl.value || "").toLowerCase().trim();
 
-  const filtered = records.filter(r => {
+  const filtered = activeRecords().filter(r => {
     const type = (r.type || "").toLowerCase();
     const note = (r.note || "").toLowerCase();
     const vs = (r.vs || "").toLowerCase();
@@ -780,21 +779,20 @@ function render(){
   });
 
   const list = filtered.slice(-2).reverse();
-  countEl.innerText = "Zobrazeno " + list.length + " / " + records.length;
+  countEl.innerText = "Zobrazeno " + list.length + " / " + activeRecords().length;
 
   let html = "<tr><th>VS</th><th>Částka</th><th>Typ</th><th>Součet VS</th><th>Poznámka</th><th>Datum</th><th>PDF</th><th></th></tr>";
   list.forEach(r => {
-    const safeVs = String(r.vs).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-    const safeId = String(r.id || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-    html += `<tr onclick="openRecord('${safeVs}')">
+    const safeId = escHtml(r.id);
+    html += `<tr data-id="${safeId}" onclick="openRecord(this.dataset.id)">
       <td>${escHtml(r.vs)}</td>
       <td>${escHtml(r.amount)}</td>
       <td>${badgeHTML(r.type || "JINÉ")}</td>
       <td>${escHtml(getPaid(r.vs))}</td>
       <td>${escHtml(r.note || "")}</td>
       <td>${escHtml(formatDateLong(r.date))}</td>
-      <td><button type="button" class="printbtn" onclick="exportOne('${safeId}', event)">PDF</button></td>
-      <td><button type="button" class="delbtn" onclick="deleteRecord('${safeId}', event)">✕</button></td>
+      <td><button type="button" class="printbtn" data-id="${safeId}" onclick="exportOne(this.dataset.id, event)">PDF</button></td>
+      <td><button type="button" class="delbtn" data-id="${safeId}" onclick="deleteRecord(this.dataset.id, event)">✕</button></td>
     </tr>`;
   });
 
@@ -804,93 +802,32 @@ function render(){
 
 function renderFull(){
   if(!tableFullEl) return;
-
   const q = (searchFullEl?.value || "").toLowerCase().trim();
-  let html = "<tr><th>VS</th><th>Částka</th><th></th></tr>";
-
-  for(let i = records.length - 1; i >= 0; i--){
-    const r = records[i];
-    if(!r) continue;
-
-    const text = (
-      String(r.vs || "") + " " +
-      String(r.amount || "") + " " +
-      String(r.note || "") + " " +
-      String(r.type || "")
-    ).toLowerCase();
-
-    if(q && !text.includes(q)) continue;
-
-    const safeId = String(r.id || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-
-    html += "<tr>" +
-      "<td>" + escHtml(r.vs) + "</td>" +
-      "<td>" + escHtml(r.amount) + "</td>" +
-      "<td>" +
-        "<button type=\"button\" onclick=\"exportOne('" + safeId + "', event)\">PDF</button> " +
-        "<button type=\"button\" onclick=\"deleteRecord('" + safeId + "', event)\">✕</button>" +
-      "</td>" +
-    "</tr>";
-  }
-
-  tableFullEl.innerHTML = html;
+  const result = activeRecords().slice().reverse().filter(r =>
+    [r.vs,r.amount,r.note,r.type].join(" ").toLowerCase().includes(q));
+  tableFullEl.innerHTML = "<tr><th>VS</th><th>Částka</th><th></th></tr>" + result.map(r=>{
+    const id = escHtml(r.id);
+    return `<tr><td>${escHtml(r.vs)}</td><td>${escHtml(r.amount)}</td><td><button type="button" data-id="${id}" onclick="exportOne(this.dataset.id,event)">PDF</button> <button type="button" data-id="${id}" onclick="deleteRecord(this.dataset.id,event)">✕</button></td></tr>`;
+  }).join("");
 }
 
-async function deleteRecord(id, e){
+async function deleteRecord(id,e){
   if(e) e.stopPropagation();
-  if(!confirm("Opravdu smazat záznam?")) return;
-
-  const idx = records.findIndex(r => String(r.id) === String(id));
-  if(idx < 0) return;
-
-  // Smazání se NESMÍ lokálně ztratit dřív, než ověříme server.
-  // Nejdřív vytvoříme tombstone, pak DELETE, pak kontrolní SELECT.
-  records[idx].deletedPendingSync = true;
-  records[idx].pendingSync = false;
+  const r = activeRecords().find(x=>String(x.id)===String(id));
+  if(!r || !confirm("Opravdu smazat záznam?")) return;
+  r.deletedPendingSync = true;
+  r.pendingSync = false;
   saveLocalRecords();
-  render();
-  updateSyncStatus();
-
-  if(!navigator.onLine) return;
-
-  try{
-    await ensureQrTable();
-    await turso("DELETE FROM forvisionqr WHERE id=?",[String(id)]);
-
-    // Ověření: záznam opravdu nesmí na serveru existovat.
-    const check = await turso("SELECT id FROM forvisionqr WHERE id=? LIMIT 1",[String(id)]);
-    if(tursoRows(check).length){
-      throw new Error("Server záznam po DELETE stále obsahuje");
-    }
-
-    records = records.filter(r => String(r.id) !== String(id));
-    saveLocalRecords();
-
-    // Ihned znovu načíst server, aby všechny PC viděly stejný stav.
-    const result = await turso("SELECT id,vs,amount,type,note,date FROM forvisionqr ORDER BY date");
-    const data = tursoRows(result).map(r=>({...r,amount:Number(r.amount||0)}));
-    serverCount = data.length;
-    const pendingLocal = records.filter(r => r.pendingSync && !r.deletedPendingSync);
-    const byId = new Map(data.map(r => [String(r.id), {...r, pendingSync:false}]));
-    for(const r of pendingLocal){ if(!byId.has(String(r.id))) byId.set(String(r.id), r); }
-    records = Array.from(byId.values()).sort((a,b)=>new Date(a.date)-new Date(b.date));
-    lastSyncText = formatDateLong(new Date().toISOString());
-    saveLocalRecords();
-  }catch(err){
-    console.error("DELETE/SYNC selhal:", id, err);
-    // tombstone ponecháme; další sync DELETE zopakuje.
-  }
-
   render();
   updateSummary();
   updateSyncStatus();
+  await syncPendingToTurso();
 }
-
 
 function exportOne(id, e){
   if(e) e.stopPropagation();
 
-  const r = records.find(x => String(x.id) === String(id));
+  const r = activeRecords().find(x => String(x.id) === String(id));
   if(!r) return;
 
   const wrapper = document.createElement("div");
@@ -910,21 +847,23 @@ function exportOne(id, e){
 }
 
 function exportCSV(){
-  let csv = "ID;VS;částka;typ;celkem_pod_VS;datum;poznámka\n";
-  records.forEach(r => {
-    csv += `${r.id || ""};${r.vs};${r.amount};${r.type || ""};${getPaid(r.vs)};${formatDateLong(r.date)};${String(r.note || "").replace(/\n/g, " ")}\n`;
-  });
-  const blob = new Blob(["\uFEFF" + csv], {type: "text/csv;charset=utf-8;"});
+  const cell = v => {
+    let value = String(v ?? "");
+    if(/^[\s]*[=+\-@]/.test(value)) value = "'" + value;
+    return '"' + value.replace(/"/g,'""') + '"';
+  };
+  const rows = activeRecords().map(r=>[r.id,r.vs,r.amount,r.type,getPaid(r.vs),formatDateLong(r.date),r.note]);
+  const csv = "ID;VS;částka;typ;celkem_pod_VS;datum;poznámka\n" + rows.map(row=>row.map(cell).join(";")).join("\n");
+  const url = URL.createObjectURL(new Blob(["\uFEFF"+csv],{type:"text/csv;charset=utf-8;"}));
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = "forvision.csv";
-  a.click();
+  a.href = url; a.download = "forvision.csv"; a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
 
 async function exportZIP(){
   const zip = new JSZip();
 
-  for(const r of records){
+  for(const r of activeRecords()){
     const wrapper = document.createElement("div");
     wrapper.style.width = "300px";
     wrapper.style.padding = "20px";
@@ -965,32 +904,7 @@ function toggleHistory(){
 }
 
 async function refreshCompleteHistory(){
-  // COMPLETE = aktuální kompletní historie ze serveru Turso.
-  // Nezávisí jen na tom, co bylo právě načteno v lokálním poli records.
-  if(!navigator.onLine){
-    renderFull();
-    return;
-  }
-  try{
-    await ensureQrTable();
-    const result = await turso("SELECT id,vs,amount,type,note,date FROM forvisionqr ORDER BY date");
-    const serverData = tursoRows(result).map(r=>({...r,amount:Number(r.amount||0),pendingSync:false}));
-    serverCount = serverData.length;
-
-    // Zachovat jen skutečně neodeslané lokální položky; server je zdroj pravdy.
-    const pendingLocal = records.filter(r => r.pendingSync && !r.deletedPendingSync);
-    const byId = new Map(serverData.map(r => [String(r.id), r]));
-    for(const r of pendingLocal){
-      if(!byId.has(String(r.id))) byId.set(String(r.id), r);
-    }
-    records = Array.from(byId.values()).sort((a,b)=>new Date(a.date)-new Date(b.date));
-    lastSyncText = formatDateLong(new Date().toISOString());
-    saveLocalRecords();
-    render();
-    updateSyncStatus();
-  }catch(e){
-    console.error("COMPLETE historie: načtení Turso selhalo", e);
-  }
+  await syncPendingToTurso();
   renderFull();
 }
 
@@ -1018,7 +932,8 @@ function openSetup(){
   }
   const i = prompt("IBAN:", iban);
   if(i !== null && i !== ""){
-    const novy=i.replace(/\s/g,'');
+    const novy=i.replace(/\s/g,'').toUpperCase();
+    if(!validIban(novy)){ alert('Neplatný IBAN.'); return; }
     if(!confirm('Měníte účet pro QR platby.\n\nStarý: '+iban+'\n\nNový: '+novy+'\n\nPokračovat?')) return;
     iban = novy;
     localStorage.setItem("iban", iban);
@@ -1027,74 +942,36 @@ function openSetup(){
 }
 
 async function confirmQR(){
-  if(!pendingQr) return;
-
-  pendingQr.pendingSync = true;
-  records.push(pendingQr);
-  saveLocalRecords();
-
+  if(!pendingQr || confirmingPayment) return;
+  confirmingPayment = true;
+  const button = document.getElementById("confirmPayment");
+  button.disabled = true;
+  const r = pendingQr;
   try{
-    if(navigator.onLine){
-      const testId = String(pendingQr.id);
-      await saveRecord(pendingQr);
-
-      // DEBUG: okamžitě ověřit, že INSERT je skutečně na serveru
-      const verify = await turso(`SELECT id,vs,amount,type,note,date FROM forvisionqr WHERE id=?`, [testId]);
-      const verifyRows = tursoRows(verify);
-      if(!verifyRows.length){
-        throw new Error("INSERT proběhl bez chyby, ale záznam na serveru nebyl nalezen.");
-      }
-
-      pendingQr.pendingSync = false;
-      saveLocalRecords();
-      serverCount = Number(tursoRows(await turso(`SELECT COUNT(*) AS c FROM forvisionqr`))[0]?.c || 0);
-      lastSyncAt = new Date();
-      alert("TURSO ZÁPIS OK\nVS: " + pendingQr.vs + "\nServer nyní: " + serverCount);
-    } else {
-      throw new Error("Prohlížeč je OFFLINE");
+    r.pendingSync = true;
+    records.push(r);
+    try{saveLocalRecords()}catch(e){
+      records = records.filter(x=>x.id!==r.id);
+      alert("Platbu se nepodařilo uložit lokálně. Zkus znovu.");
+      return;
     }
-  }catch(e){
-    pendingQr.pendingSync = true;
-    saveLocalRecords();
-    serverCount = null;
-    alert("TURSO ZÁPIS CHYBA\n\n" + (e && e.message ? e.message : String(e)));
-    console.error("TURSO INSERT DEBUG:", e);
+    lastVS = Math.max(lastVS,annualSequence(r.vs));
+    save();
+    pendingQr = null;
+    currentRecord = null;
+    overlayEl.style.display = "none";
+    qrEl.innerHTML = "";
+    newVS();
+    render();
+    updateSyncStatus();
+    await syncPendingToTurso();
+  }finally{
+    confirmingPayment = false;
+    button.disabled = false;
   }
-
-  pendingQr = null;
-  overlayEl.style.display = "none";
-  qrEl.innerHTML = "";
-
-  amountEl.value = "";
-  noteEl.value = "";
-
-  newVS();
-  render();
-  updateSyncStatus();
 }
 
-function editRecord(id){
-  const r = records.find(x => String(x.id) === String(id));
-  if(!r) return;
 
-  vsEl.value = displayVs(r.vs);
-  amountEl.value = r.amount;
-  noteEl.value = r.note || "";
-
-  currentType = r.type;
-  document.querySelectorAll(".type-btn").forEach(btn=>{
-    btn.classList.remove("active");
-    if(btn.innerText === r.type) btn.classList.add("active");
-  });
-
-  pendingQr = null;
-  try{ closeQR(); }catch(e){}
-
-  records = records.filter(x => String(x.id) !== String(id));
-  save();
-  render();
-  updateSummary();
-}
 
 // close panel on click outside
 document.addEventListener("click", function(e){
@@ -1197,6 +1074,8 @@ async function syncPendingToTurso(){
     for(const r of records.filter(r => r.pendingSync && !r.deletedPendingSync)){
       try{
         await saveRecord(r);
+        const check = await turso("SELECT id FROM forvisionqr WHERE id=? LIMIT 1",[String(r.id)]);
+        if(!tursoRows(check).length) throw new Error("Záznam po zápisu nebyl nalezen");
         r.pendingSync = false;
       }catch(e){
         console.error("SYNC záznamu selhal:", r.id, e);
@@ -1229,12 +1108,12 @@ async function syncPendingToTurso(){
 
     // SERVER JE ZDROJ PRAVDY. Po úspěšném načtení zobrazíme přesně
     // obsah Turso a ponecháme jen skutečně neodeslané lokální záznamy.
-    const pendingLocal = records.filter(r => r.pendingSync && !r.deletedPendingSync);
-    const byId = new Map(data.map(r => [r.id, {...r, pendingSync:false}]));
-    for(const r of pendingLocal){
-      if(!byId.has(r.id)) byId.set(r.id, r);
-    }
+    const pendingLocal = records.filter(r=>r.pendingSync || r.deletedPendingSync);
+    const byId = new Map(data.map(r=>[String(r.id),{...r,pendingSync:false}]));
+    for(const r of pendingLocal) byId.set(String(r.id),r);
     records = Array.from(byId.values()).sort((a,b)=>new Date(a.date)-new Date(b.date));
+    lastVS = records.reduce((m,r)=>Math.max(m,annualSequence(r.vs)),lastVS);
+    save();
 
     lastSyncText = formatDateLong(new Date().toISOString());
     saveLocalRecords();
@@ -1250,20 +1129,10 @@ async function syncPendingToTurso(){
 }
 
 async function loadTurso(){
+  const initial = nextOrderVS();
+  if(!vsEl.value) vsEl.value = initial;
   await syncPendingToTurso();
-
-  let max = 0;
-
-  records.forEach(r=>{
-    const n = parseInt((r.vs || "").slice(-3),10);
-    if(!isNaN(n) && n > max) max = n;
-  });
-
-  lastVS = max;
-  localStorage.setItem("lastVS", String(lastVS));
-
-  vsEl.value = String(max + 1).padStart(3,"0");
-
+  if(vsEl.value===initial && !amountEl.value && !noteEl.value) vsEl.value = nextOrderVS();
   updateSummary();
 }
 
@@ -1323,7 +1192,8 @@ function qrPokladniKniha(){
       if(!mesic || !rok) return;
   }
 
-  const seznam = records.filter(r=>{
+  if(!Number.isInteger(Number(mesic)) || Number(mesic)<1 || Number(mesic)>12 || !/^\d{4}$/.test(String(rok))) { alert("Neplatný měsíc nebo rok."); return; }
+  const seznam = activeRecords().filter(r=>{
       const dt = new Date(r.date);
       return ((dt.getMonth()+1 == mesic) && (dt.getFullYear() == rok));
   });
@@ -1347,10 +1217,10 @@ function qrPokladniKniha(){
       html += `
       <tr>
         <td>${formatDateLong(r.date)}</td>
-        <td>${r.vs}</td>
+        <td>${escHtml(r.vs)}</td>
         <td>${escHtml(r.note||'')}</td>
-        <td>${r.type}</td>
-        <td>${r.amount}</td>
+        <td>${escHtml(r.type)}</td>
+        <td>${escHtml(r.amount)}</td>
       </tr>`;
   });
 
@@ -1362,6 +1232,7 @@ function qrPokladniKniha(){
   <b>Provize 3 %:</b> ${(celkem*0.03).toLocaleString('cs-CZ',{minimumFractionDigits:2,maximumFractionDigits:2})} Kč`;
 
   const w = window.open('', '_blank');
+  if(!w){alert('Povol vyskakovací okna pro tisk.');return;}
   const generated = new Date().toLocaleString('cs-CZ');
 
   w.document.write(`<html><head><title>QR Pokladní kniha</title>
@@ -1385,6 +1256,8 @@ function qrPokladniKniha(){
 
 
 loadLocalRecords();
+lastVS = records.reduce((m,r)=>Math.max(m,annualSequence(r.vs)),lastVS);
+save();
 render();
 updateSummary();
 updateSyncStatus();
